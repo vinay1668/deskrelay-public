@@ -15,12 +15,19 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let keys = Keyboard()
     private let mic = Microphone()
     private let pad = Trackpad()
+    private let speaker = Speaker()
+    private let playbackSwitch = NSSwitch()
+    private var playbackRequested = false
+    private var resumeSharing: (keyboard: Bool, pointer: Bool, mic: Bool, playback: Bool)?
+    private var canResumeSharing = true
+    private var macAsleep = false
+    private var macLocked = false
     private let trackpad = NSSwitch()
     private let master = NSSwitch()
     private var requestID = 0
-    private var allOn: Bool { keys.active && pad.active && mic.active }
+    private var allOn: Bool { keys.active && pad.active && mic.active && (!link.playbackReady || playbackRequested) }
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 570),
+    private let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 620),
         styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel], backing: .buffered, defer: false)
     private let address = NSTextField()
     private let state = label("Connect to Ubuntu", size: 24, weight: .semibold)
@@ -32,7 +39,7 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let code = label("", size: 18, weight: .bold)
     private let approve = NSButton()
     private let forget = NSButton()
-    private let note = label("Hold Fn if needed. F9 switches all three devices together.", size: 12)
+    private let note = label("Hold Fn if needed. F9 switches inputs and Ubuntu audio together.", size: 12)
     private var controls = [NSView]()
     private var pendingMic = false
     private var lastShortcut = Date.distantPast
@@ -73,6 +80,22 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             self.warn("Ubuntu audio unavailable. Check its sound server and restart DeskRelay.")
         }
+        link.playback = { [weak self] pcm in self?.speaker.receive(pcm) }
+        link.playbackStatus = { [weak self] ready in
+            guard let self = self, self.playbackRequested else { return }
+            if ready {
+                self.speaker.start()
+            } else {
+                self.playbackRequested = false
+                self.speaker.stop()
+                self.warn("Ubuntu could not route sound to the Mac. Check Ubuntu Sound settings.")
+            }
+            self.refresh()
+        }
+        speaker.failed = { [weak self] in
+            self?.setPlayback(false)
+            self?.warn("Mac audio output is unavailable. Check Sound → Output.")
+        }
         link.latency = { [weak self] ms in self?.meter.stringValue = "\(ms) ms RTT" }
         link.changed = { [weak self] connected in self?.updateLink(connected) }
         keys.output = { [weak self] key, down in self?.link.send(Data([69, key, down ? 1 : 0])) }
@@ -95,18 +118,22 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.flipMic()
             self?.warn("Microphone interrupted. Select a working input in Sound settings.")
         }
-        for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
-                     NSWorkspace.screensDidSleepNotification] {
-            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(suspend), name: name, object: nil)
-        }
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(suspend),
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(didLock), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(didUnlock), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        let center = DistributedNotificationCenter.default()
+        center.addObserver(self, selector: #selector(didLock),
             name: NSNotification.Name("com.apple.screenIsLocked"), object: nil)
+        center.addObserver(self, selector: #selector(didUnlock),
+            name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil)
         updateLink(false)
         openPanel()
     }
 
     private func add(_ view: NSView, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) {
-        view.frame = NSRect(x: x, y: 570 - y - h, width: w, height: h)
+        view.frame = NSRect(x: x, y: 620 - y - h, width: w, height: h)
         window.contentView!.addSubview(view)
     }
 
@@ -144,12 +171,13 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         card.wantsLayer = true
         card.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
         card.layer?.cornerRadius = 14
-        add(card, 22, 204, 316, 230)
+        add(card, 22, 204, 316, 280)
         for (title, key, y, control, action) in [
-            ("All three", "F9", 220, master, #selector(flipAll)),
+            ("Share everything", "F9", 220, master, #selector(flipAll)),
             ("Keyboard", "F6", 277, keyboard, #selector(flipKeyboard)),
             ("Microphone", "F7", 332, microphone, #selector(flipMic)),
-            ("Trackpad", "F8", 388, trackpad, #selector(flipPad))] {
+            ("Trackpad", "F8", 388, trackpad, #selector(flipPad)),
+            ("Ubuntu audio", "", 442, playbackSwitch, #selector(flipPlayback))] {
             let row = label(title, size: 15, weight: .medium)
             row.textColor = control === master ? jade : .white
             let shortcut = label(key, size: 13, weight: .semibold)
@@ -167,12 +195,12 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add(code, 25, 277, 310, 28)
         button(approve, "Codes match", #selector(confirm))
         add(approve, 85, 321, 190, 36)
-        add(note, 24, 451, 312, 53)
+        add(note, 24, 500, 312, 53)
         button(forget, "Forget PC", #selector(resetPeer))
-        add(forget, 17, 514, 111, 32)
+        add(forget, 17, 564, 111, 32)
         let quit = NSButton()
         button(quit, "Quit", #selector(exitApp))
-        add(quit, 260, 514, 82, 32)
+        add(quit, 260, 564, 82, 32)
     }
 
     @objc private func showPanel() {
@@ -217,8 +245,26 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             note.stringValue = registered ? "Hold Fn if needed. Control + Option + Esc disconnects while the keyboard is shared." :
                 "A shortcut is in use by another app. Use the available switches instead."
+            if let previous = resumeSharing {
+                resumeSharing = nil
+                if previous.keyboard && AXIsProcessTrusted() { flipKeyboard() }
+                if previous.pointer && AXIsProcessTrusted() { _ = setPad(true) }
+                if previous.mic && link.audioReady && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+                    flipMic()
+                }
+                if previous.playback { setPlayback(true) }
+            }
         } else {
-            note.stringValue = "Hold Fn if needed. F9 switches all three devices together."
+            if link.reconnecting && canResumeSharing {
+                if keys.active || pad.active || mic.active || playbackRequested {
+                    resumeSharing = (keys.active, pad.active, mic.active, playbackRequested)
+                }
+            } else {
+                resumeSharing = nil
+            }
+            playbackRequested = false
+            speaker.stop()
+            note.stringValue = "Hold Fn if needed. F9 switches inputs and Ubuntu audio together."
             pad.stop()
             requestID += 1
             keys.stop()
@@ -233,26 +279,28 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func refresh() {
         let live = link.online
         let destination = keys.active ? "PC" : "Mac"
-        item.button?.title = (live ? destination : "DeskRelay") + (pad.active ? " ↗" : "") + (mic.active ? "  ● MIC" : "")
+        item.button?.title = (live ? destination : "DeskRelay") + (pad.active ? " ↗" : "") + (mic.active ? "  ● MIC" : "") + (speaker.active ? "  ♫" : "")
         item.button?.image = NSImage(systemSymbolName: live ? "keyboard" : "keyboard.badge.ellipsis",
                                      accessibilityDescription: "DeskRelay")
         item.button?.imagePosition = .imageLeading
-        state.stringValue = live ? "Typing on \(destination)" : (link.busy ? "Connecting…" : "Connect to Ubuntu")
+        state.stringValue = live ? "Typing on \(destination)" : (link.reconnecting ? "Waiting for Ubuntu" : (link.busy ? "Connecting…" : "Connect to Ubuntu"))
         keyboard.state = keys.active ? .on : .off
         microphone.state = mic.active ? .on : .off
         trackpad.state = pad.active ? .on : .off
         master.state = allOn ? .on : .off
         trackpad.isEnabled = live && link.pointerReady && keys.padShortcut && !pendingMic
         master.isEnabled = trackpad.isEnabled && link.audioReady
+        playbackSwitch.state = playbackRequested ? .on : .off
+        playbackSwitch.isEnabled = live && link.playbackReady
         keyboard.isEnabled = live
         microphone.isEnabled = live && link.audioReady && !pendingMic
-        connect.title = live ? "Disconnect" : (link.busy ? "Cancel" : "Connect")
-        address.isEnabled = !link.busy
-        forget.isEnabled = !link.busy && FileManager.default.fileExists(atPath: Peer.file.path)
+        connect.title = live ? "Disconnect" : ((link.busy || link.reconnecting) ? "Cancel" : "Connect")
+        address.isEnabled = !link.busy && !link.reconnecting
+        forget.isEnabled = !link.busy && !link.reconnecting && FileManager.default.fileExists(atPath: Peer.file.path)
     }
 
     @objc private func toggleConnection() {
-        if link.busy { link.stop(); return }
+        if link.busy || link.reconnecting { link.stop(); return }
         let ip = address.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = ip.split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt8($0) }
         guard parts.count == 4, parts.map({ String($0) }).joined(separator: ".") == ip,
@@ -313,7 +361,18 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         _ = setPad(!pad.active)
     }
 
+    private func setPlayback(_ on: Bool) {
+        guard link.online, link.playbackReady, playbackRequested != on else { return }
+        playbackRequested = on
+        if !on { speaker.stop() }
+        link.send(Data((on ? "S1" : "S0").utf8))
+        refresh()
+    }
+
+    @objc private func flipPlayback() { setPlayback(!playbackRequested) }
+
     private func stopAll() {
+        setPlayback(false)
         requestID += 1
         pendingMic = false
         if pad.active { _ = setPad(false) }
@@ -326,7 +385,7 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard link.online else { return }
         if allOn || pendingMic || (pad.active && !link.audioReady) { stopAll(); return }
         guard link.pointerReady, keys.padShortcut, link.audioReady else {
-            warn("All three need Ubuntu pointer and mic access and a free F8 shortcut."); return
+            warn("F9 needs Ubuntu pointer and mic access and a free F8 shortcut."); return
         }
         guard AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) else {
             warn("Allow DeskRelay in Privacy & Security → Accessibility, then reopen it."); return
@@ -344,7 +403,7 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             link.send(Data("K1".utf8))
         }
-        if !link.online || !setPad(true) { stopAll() }
+        if link.online && setPad(true) { setPlayback(true) } else { stopAll() }
         refresh()
     }
 
@@ -397,7 +456,22 @@ final class DeskApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func suspend() { link.stop("Sharing stopped · reconnect when ready") }
+    private func pauseOnMac() {
+        canResumeSharing = false
+        resumeSharing = nil
+        link.pause()
+    }
+
+    private func resumeOnMac() {
+        guard !macAsleep && !macLocked else { return }
+        canResumeSharing = true
+        link.resume()
+    }
+
+    @objc private func willSleep() { macAsleep = true; pauseOnMac() }
+    @objc private func didWake() { macAsleep = false; resumeOnMac() }
+    @objc private func didLock() { macLocked = true; pauseOnMac() }
+    @objc private func didUnlock() { macLocked = false; resumeOnMac() }
     @objc private func exitApp() { NSApp.terminate(nil) }
     func applicationWillTerminate(_ notification: Notification) { link.stop() }
 }

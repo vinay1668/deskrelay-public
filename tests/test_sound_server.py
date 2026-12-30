@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ubuntu"))
-from devices import Microphone, pactl
+from devices import Microphone, Playback, pactl
 
 
 def test_mic():
@@ -48,6 +48,36 @@ def test_mic():
     assert mic.name not in pactl("list", "short", "sources")
 
 
+def test_playback():
+    playback = Playback()
+    stream = subprocess.Popen(["pacat", "--raw", "--playback", "--channels=2",
+                               "--rate=48000", "--format=s16le", "--latency-msec=20",
+                               "--client-name=TestPlayer"], stdin=subprocess.PIPE, bufsize=0)
+    sample = b"\x00\x18\x00\xe8"
+    try:
+        time.sleep(.15)
+        playback.start()
+        assert pactl("get-default-sink") == playback.name
+        os.set_blocking(stream.stdin.fileno(), False)
+        recorded = bytearray()
+        for _ in range(150):
+            try:
+                stream.stdin.write(sample * 480)
+            except BlockingIOError:
+                pass
+            time.sleep(.01)
+            recorded.extend(playback.packet())
+        assert sample * 10 in recorded, "Existing player did not reach the stereo monitor"
+    finally:
+        playback.close()
+        stream.terminate()
+        stream.wait(2)
+        stream.stdin.close()
+    assert pactl("get-default-sink") == "test_sink"
+    assert playback.name not in pactl("list", "short", "sinks")
+    print("Stereo playback forwarded and the previous output restored")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         os.chmod(tmp, 0o700)
@@ -69,6 +99,7 @@ if __name__ == "__main__":
                     break
                 time.sleep(.03)
             test_mic()
+            test_playback()
         finally:
             server.terminate()
             server.wait(4)

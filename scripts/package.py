@@ -4,7 +4,7 @@ import io
 import tarfile
 
 CONTROL = """Package: deskrelay
-Version: 0.2.0
+Version: 0.3.0
 Section: utils
 Priority: optional
 Architecture: all
@@ -52,7 +52,7 @@ files = {"usr/lib/deskrelay/" + p.name: p.read_bytes() for p in Path("ubuntu").g
 files["usr/lib/deskrelay/launch.py"] = LAUNCHER.encode()
 files["usr/share/applications/io.deskrelay.Receiver.desktop"] = DESKTOP.encode()
 files["usr/share/icons/hicolor/256x256/apps/deskrelay.png"] = Path("build/DeskRelay.iconset/icon_256x256.png").read_bytes()
-with open("build/deskrelay-ubuntu_0.2.0_all.deb", "wb") as out:
+with open("build/deskrelay-ubuntu_0.3.0_all.deb", "wb") as out:
     out.write(b"!<arch>\n")
     for name, content in [
         ("debian-binary", b"2.0\n"),

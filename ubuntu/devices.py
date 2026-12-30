@@ -8,7 +8,7 @@ import time
 
 
 class Keyboard:
-    def __init__(self, ready, error):
+    def __init__(self, ready, error, revoked=None, restore_token=None):
         from gi.repository import Gio, GLib
         self.gio, self.v = Gio, GLib.Variant
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -16,6 +16,8 @@ class Keyboard:
         self.path = "/org/freedesktop/portal/desktop"
         self.iface = "org.freedesktop.portal.RemoteDesktop"
         self.ready, self.error = ready, error
+        self.on_revoked = revoked or error
+        self.restore_token = restore_token
         self.session = None
         self.held = set()
         self.buttons = set()
@@ -55,13 +57,20 @@ class Keyboard:
         self.session = values["session_handle"]
         self.bus.signal_subscribe(self.dest, "org.freedesktop.portal.Session", "Closed",
                                   self.session, None, 0, self.revoked)
-        self.request("SelectDevices", "(oa{sv})", (self.session,),
-                     {"types": self.v("u", 3)}, self.begin)
+        options = {"types": self.v("u", 3)}
+        version = self.bus.call_sync(self.dest, self.path, "org.freedesktop.DBus.Properties",
+            "Get", self.v("(ss)", (self.iface, "version")), None, 0, 1500, None).unpack()[0]
+        if version >= 2:
+            options["persist_mode"] = self.v("u", 1)
+            if self.restore_token:
+                options["restore_token"] = self.v("s", self.restore_token)
+        self.request("SelectDevices", "(oa{sv})", (self.session,), options, self.begin)
 
     def begin(self, _):
         self.request("Start", "(osa{sv})", (self.session, ""), {}, self.started)
 
     def started(self, values):
+        self.restore_token = values.get("restore_token")
         self.pointer = bool(values.get("devices", 0) & 2)
         if values.get("devices", 0) & 1:
             self.ready()
@@ -70,7 +79,10 @@ class Keyboard:
 
     def revoked(self, *_):
         if not self.closed:
-            self.error("Ubuntu stopped keyboard sharing. Restart to reconnect.")
+            self.closed = True
+            self.held.clear()
+            self.buttons.clear()
+            self.on_revoked("Ubuntu stopped keyboard and pointer sharing.")
 
     def key(self, code, down):
         if self.closed or bool(down) == (code in self.held):
@@ -116,7 +128,8 @@ class Keyboard:
             bus.call_finish(result)
         except Exception as exc:
             if not self.closed:
-                self.error("Input unavailable. " + str(exc))
+                self.close()
+                self.on_revoked("Ubuntu input is unavailable. " + str(exc))
 
     def release(self):
         for code in tuple(self.held):
@@ -305,3 +318,85 @@ class Microphone:
         if self.directory:
             self.directory.cleanup()
             self.directory = None
+
+
+class Playback:
+    """Route Ubuntu desktop output to a temporary stereo sink."""
+    name = "deskrelay_playback"
+
+    def __init__(self):
+        self.module = self.previous = self.capture = None
+        self.moved = []
+        self.tail = b""
+
+    def start(self):
+        self.previous = pactl("get-default-sink")
+        self.module = pactl("load-module", "module-null-sink",
+                            f"sink_name={self.name}", "channels=2",
+                            "channel_map=front-left,front-right", "rate=48000",
+                            "sink_properties=device.description=DeskRelay_to_Mac")
+        try:
+            self.capture = subprocess.Popen([
+                "parec", "--raw", f"--device={self.name}.monitor", "--format=s16le",
+                "--rate=48000", "--channels=2", "--latency-msec=20",
+                "--process-time-msec=10", "--client-name=DeskRelayPlayback"
+            ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            os.set_blocking(self.capture.stdout.fileno(), False)
+            sinks = {entry["name"]: entry["index"] for entry in
+                     json.loads(pactl("--format=json", "list", "sinks"))}
+            previous = sinks.get(self.previous)
+            streams = json.loads(pactl("--format=json", "list", "sink-inputs"))
+            pactl("set-default-sink", self.name)
+            for stream in streams:
+                if previous is not None and stream.get("sink") == previous:
+                    index = str(stream["index"])
+                    try:
+                        pactl("move-sink-input", index, self.name)
+                    except subprocess.CalledProcessError:
+                        continue  # The application may have closed this stream.
+                    self.moved.append(index)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.close()
+            raise
+
+    def packet(self):
+        data = self.capture.stdout.read(1920)
+        if data is None:
+            return b""
+        if not data:
+            raise EOFError("Playback source disappeared")
+        data = self.tail + data
+        end = len(data) - len(data) % 4
+        self.tail = data[end:]
+        return data[:end]
+
+    def close(self):
+        if self.module:
+            # Keep a newer choice made by the user while streaming.
+            try:
+                if self.previous and pactl("get-default-sink") == self.name:
+                    pactl("set-default-sink", self.previous)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                sinks = json.loads(pactl("--format=json", "list", "sinks"))
+                relay_sink = next((sink["index"] for sink in sinks if sink["name"] == self.name), None)
+                for stream in json.loads(pactl("--format=json", "list", "sink-inputs")):
+                    index = str(stream["index"])
+                    if index in self.moved and stream.get("sink") == relay_sink:
+                        try:
+                            pactl("move-sink-input", index, self.previous)
+                        except subprocess.CalledProcessError:
+                            pass
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            self.moved.clear()
+            try:
+                pactl("unload-module", self.module)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            self.module = self.previous = None
+        if self.capture:
+            Microphone.stop_process(self.capture, self.capture.stdout)
+            self.capture = None
+        self.tail = b""

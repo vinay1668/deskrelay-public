@@ -11,6 +11,8 @@ import threading
 import time
 from pathlib import Path
 
+from devices import Playback
+
 PORT = 48521
 MAX_PACKET = 8193
 
@@ -135,8 +137,11 @@ class Receiver:
         hello = receive(sock, 4)
         if len(hello) != 33:
             return
-        extended = hello[:1] in (b"n", b"r")
-        if extended:
+        extended = hello[:1] in (b"n", b"r", b"v", b"w")
+        supports_playback = hello[:1] in (b"v", b"w")
+        if supports_playback:
+            hello = (b"N" if hello[0] == 118 else b"R") + hello[1:]
+        elif extended:
             hello = hello[:1].upper() + hello[1:]
         if self.peer.exists():
             if hello[:1] != b"R" or not secrets.compare_digest(
@@ -168,16 +173,64 @@ class Receiver:
         # never leave the sender claiming that an unusable mic is live.
         audio_ok = self.desktop.audio_ok
         pointer_ok = extended and self.desktop.pointer_ok
-        send(sock, (b"O" if audio_ok else b"B") + (b"T" if pointer_ok else b""))
+        send(sock, (b"O" if audio_ok else b"B") + (b"T" if pointer_ok else b"")
+             + (b"S" if supports_playback else b""))
         self.desktop.connected(address)
+        if supports_playback:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+        playback = Playback()
+        try:
+            self.relay(sock, audio_ok, pointer_ok, supports_playback, playback)
+        finally:
+            playback.close()
+
+    def relay(self, sock, audio_ok, pointer_ok, supports_playback, playback):
         keyboard = mic = pointer = False
+        deadline = time.monotonic() + 1.8
         while not self.stopped.is_set():
-            msg = receive(sock, 1.8)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError()
+            inputs = [sock]
+            if playback.capture:
+                inputs.append(playback.capture.stdout)
+            ready = [sock] if sock.pending() else select.select(inputs, [], [], left)[0]
+            if not ready:
+                raise TimeoutError()
+            if sock not in ready:
+                try:
+                    pcm = playback.packet()
+                except (EOFError, OSError):
+                    playback.close()
+                    self.desktop.playback(False)
+                    sock.settimeout(.2)
+                    send(sock, b"SF")
+                    continue
+                if pcm:
+                    # If the connection is stalled, close it rather than retaining stale audio.
+                    sock.settimeout(.1)
+                    send(sock, b"H" + pcm)
+                continue
+            msg = receive(sock, left)
+            deadline = time.monotonic() + 1.8
             if audio_ok and not self.desktop.audio_ok:
                 send(sock, b"B")
                 audio_ok = False
             if msg == b"P":
                 send(sock, b"P")
+            elif supports_playback and msg in (b"S0", b"S1"):
+                if msg == b"S1" and not playback.capture:
+                    try:
+                        playback.start()
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        send(sock, b"SF")
+                    else:
+                        self.desktop.playback(True)
+                        send(sock, b"S1")
+                elif msg == b"S0":
+                    playback.close()
+                    self.desktop.playback(False)
+                deadline = time.monotonic() + 1.8
             elif msg in (b"K0", b"K1"):
                 keyboard = msg == b"K1"
                 self.desktop.keyboard(keyboard)

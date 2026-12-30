@@ -72,6 +72,8 @@ class Window(Gtk.ApplicationWindow):
         self.folder = Path(GLib.get_user_config_dir()) / "deskrelay"
         self.audio_device = Microphone()
         self.keys = self.receiver = self.approval = None
+        self.restore_token = None
+        self.restoring = False
         self.stopping = False
         self.audio_ok = False
         self.live = False
@@ -99,6 +101,7 @@ class Window(Gtk.ApplicationWindow):
         self.keyboard_state = self.row(panel, "Keyboard")
         self.pointer_state = self.row(panel, "Trackpad")
         self.mic_state = self.row(panel, "Microphone")
+        self.playback_state = self.row(panel, "Ubuntu audio")
         panel.add(label("From Mac"))
         self.meter = Gtk.LevelBar()
         panel.add(self.meter)
@@ -111,12 +114,15 @@ class Window(Gtk.ApplicationWindow):
         self.note = label("Turn on the mic before starting dictation.")
         root.add(self.note)
         controls = Gtk.Box(spacing=8)
+        self.restore = button("Restore input access", self.restore_input)
+        root.add(self.restore)
         self.forget = button("Forget Mac", self.confirm_forget)
         controls.pack_start(self.forget, True, True, 0)
         controls.pack_start(button("Stop and quit", self.close), True, True, 0)
         root.pack_end(controls, False, False, 0)
         self.show_all()
         self.pair.hide()
+        self.restore.hide()
         self.forget.set_sensitive(False)
         GLib.timeout_add(60, self.update_meter)
         GLib.idle_add(self.start)
@@ -130,11 +136,53 @@ class Window(Gtk.ApplicationWindow):
         return state
 
     def start(self):
+        if self.stopping:
+            return
         try:
-            self.keys = Keyboard(self.listen, self.fail)
+            self.keys = Keyboard(self.listen, self.permission_failed,
+                                 self.input_revoked, self.restore_token)
             self.keys.start()
         except Exception as exc:
-            self.fail(str(exc))
+            self.permission_failed(str(exc))
+
+    def permission_failed(self, message):
+        self.restoring = False
+        self.restore_token = None
+        if self.keys:
+            self.keys.close()
+        self.heading.set_text("Ubuntu input permission needed")
+        self.detail.set_text(message)
+        self.restore.show()
+
+    def restore_input(self):
+        if self.stopping or self.restoring:
+            return
+        self.restoring = True
+        self.restore.hide()
+        self.heading.set_text("Restoring input access")
+        self.detail.set_text("Approve keyboard and pointer access if Ubuntu asks.")
+        self.start()
+
+    def input_revoked(self, message):
+        if self.stopping:
+            return
+        if self.receiver:
+            self.receiver.stop()
+            self.receiver = None
+        self.audio_ok = False
+        self.audio_device.close()
+        self.heading.set_text("Ubuntu paused input sharing")
+        self.detail.set_text(message)
+        self.playback_state.set_text("Local only")
+        self.keyboard_state.set_text("Local only")
+        self.pointer_state.set_text("Local only")
+        self.mic_state.set_text("Off")
+        self.route_button.set_sensitive(False)
+        self.live = False
+        self.forget.set_sensitive(False)
+        self.restore.show()
+        if self.restore_token:
+            GLib.timeout_add(1200, self.restore_input)
 
     def choose_app(self):
         try:
@@ -162,6 +210,9 @@ class Window(Gtk.ApplicationWindow):
             self.note.set_text("Could not switch the input. Restart dictation and try again.")
 
     def listen(self):
+        self.restoring = False
+        self.restore_token = self.keys.restore_token
+        self.restore.hide()
         self.pointer_ok = self.keys.pointer
         try:
             self.receiver = Receiver(self.folder, self)
@@ -186,7 +237,7 @@ class Window(Gtk.ApplicationWindow):
         self.note.set_text("Audio unavailable. Check PipeWire or PulseAudio and restart DeskRelay.")
 
     def waiting(self):
-        if self.stopping:
+        if self.stopping or self.receiver is None:
             return
         self.approval = None
         self.pair.hide()
@@ -194,6 +245,7 @@ class Window(Gtk.ApplicationWindow):
         self.set_keyboard(False)
         self.set_trackpad(False)
         self.set_mic(False)
+        self.playback_state.set_text("Local only")
         self.heading.set_text("Waiting for Mac")
         self.detail.set_text("Enter this IP address in the DeskRelay menu on your Mac.")
         self.forget.set_sensitive(self.receiver.peer.exists())
@@ -256,6 +308,9 @@ class Window(Gtk.ApplicationWindow):
 
     def key(self, code, down):
         GLib.idle_add(self.keys.key, code, down)
+
+    def playback(self, on):
+        GLib.idle_add(self.playback_state.set_text, "To Mac" if on else "Local only")
 
     def mic(self, on):
         GLib.idle_add(self.set_mic, on)

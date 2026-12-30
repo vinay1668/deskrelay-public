@@ -30,6 +30,16 @@ final class Link {
     var status: (String) -> Void = { _ in }
     var pairing: (String) -> Void = { _ in }
     var changed: (Bool) -> Void = { _ in }
+    var playback: (Data) -> Void = { _ in }
+    var playbackStatus: (Bool) -> Void = { _ in }
+    private(set) var playbackReady = false
+    private(set) var reconnecting = false
+    private var retry: DispatchWorkItem?
+    private var target: String?
+    private var delay: Double = 1
+    private var paused = false
+    private var attempt = UUID()
+    private var pinMismatch = false
     var audioLost: () -> Void = {}
     private(set) var audioReady = false
     private(set) var pointerReady = false
@@ -51,7 +61,13 @@ final class Link {
 
     func connect(_ address: String, peer: Peer?) {
         guard !busy else { return }
+        retry?.cancel()
+        retry = nil
+        target = address
         known = peer
+        let currentAttempt = UUID()
+        attempt = currentAttempt
+        pinMismatch = false
         busy = true
         accepted = false
         certificate = Data()
@@ -62,10 +78,11 @@ final class Link {
         // Subsequent connections require the saved leaf certificate.
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { [weak self] _, trust, complete in
             let trustRef = sec_trust_copy_ref(trust).takeRetainedValue()
-            guard let self = self, let chain = SecTrustCopyCertificateChain(trustRef) as? [SecCertificate],
+            guard let self = self, self.attempt == currentAttempt, let chain = SecTrustCopyCertificateChain(trustRef) as? [SecCertificate],
                   let leaf = chain.first else { complete(false); return }
             self.certificate = SecCertificateCopyData(leaf) as Data
-            complete(peer == nil || peer?.pin == self.pin)
+            self.pinMismatch = peer != nil && peer?.pin != self.pin
+            complete(!self.pinMismatch)
         }, .main)
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
@@ -75,7 +92,7 @@ final class Link {
         let connection = NWConnection(host: NWEndpoint.Host(address), port: 48521, using: params)
         socket = connection
         status("Connecting…")
-        deadline = now + 8
+        deadline = now + (reconnecting ? 2 : 8)
         timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(timer!, forMode: .common)
         connection.stateUpdateHandler = { [weak self, weak connection] state in
@@ -84,13 +101,14 @@ final class Link {
             case .ready:
                 guard !self.certificate.isEmpty else { self.stop("Could not verify PC"); return }
                 if let key = peer?.key {
-                    self.send(Data([114]) + key)
+                    self.send(Data([119]) + key)
                 } else {
-                    self.send(Data([110]) + self.nonce)
+                    self.send(Data([118]) + self.nonce)
                 }
                 self.read(2, header: true)
             case .failed(let error):
-                self.stop("Connection failed · \(error.localizedDescription)")
+                if self.pinMismatch { self.stop("Could not verify the receiver. Check pairing."); return }
+                self.interrupted("Connection failed · \(error.localizedDescription)")
             case .waiting:
                 self.status("Waiting for local network…")
             default: break
@@ -108,7 +126,7 @@ final class Link {
     }
 
     private func tick() {
-        guard now < deadline else { stop("Timed out · control returned to Mac"); return }
+        guard now < deadline else { interrupted("Timed out · control returned to Mac"); return }
         if online && ping == nil {
             ping = now
             send(Data([80]))
@@ -120,11 +138,11 @@ final class Link {
             [weak self, weak socket] data, _, _, _ in
             guard let self = self, self.socket === socket, self.busy else { return }
             guard let bytes = data, bytes.count == count else {
-                self.stop("PC disconnected · control returned to Mac"); return
+                self.interrupted("PC disconnected · control returned to Mac"); return
             }
             if header {
                 let size = Int(bytes[0]) * 256 + Int(bytes[1])
-                guard (1...33).contains(size) else { self.stop("Invalid response"); return }
+                guard (1...(self.online && self.playbackReady ? 1921 : 33)).contains(size) else { self.stop("Invalid response"); return }
                 self.read(size, header: false)
             } else {
                 self.handle(bytes)
@@ -134,7 +152,11 @@ final class Link {
     }
 
     private func handle(_ msg: Data) {
-        if online, msg == Data([80]) {
+        if online, playbackReady, msg.first == 72, msg.count > 1, (msg.count - 1) % 4 == 0 {
+            playback(Data(msg.dropFirst()))
+        } else if online, playbackReady, msg == Data("S1".utf8) || msg == Data("SF".utf8) {
+            playbackStatus(msg.last == 49)
+        } else if online, msg == Data([80]) {
             if let start = ping { latency(Int(((now - start) * 1000).rounded())) }
             deadline = now + 1.6
             ping = nil
@@ -151,15 +173,18 @@ final class Link {
         } else if online, msg == Data([66]) {
             audioReady = false
             audioLost()
-        } else if !online, known != nil, ["O","B","OT","BT"].contains(String(decoding: msg, as: UTF8.self)) {
+        } else if !online, known != nil, ["O", "B", "OT", "BT", "OS", "BS", "OTS", "BTS"].contains(String(decoding: msg, as: UTF8.self)) {
             audioReady = msg.first == 79
-            pointerReady = msg.count == 2
+            pointerReady = msg.dropFirst().contains(84)
+            playbackReady = msg.last == 83
+            reconnecting = false
+            delay = 1
             online = true
             deadline = now + 1.6
             changed(true)
             tick()
         } else if msg == Data([88]) {
-            stop("Update the Ubuntu receiver first. If already updated, check the pairing.")
+            stop("Use DeskRelay 0.3.0 or later on Ubuntu and check pairing.")
         } else {
             stop("Unexpected reply · disconnected")
         }
@@ -176,11 +201,53 @@ final class Link {
             guard let self = self, self.socket === socket, self.busy else { return }
             self.queued -= 1
             if audio { self.audioQueued -= 1 }
-            if error != nil { self.stop("Network interrupted") }
+            if error != nil { self.interrupted("Network interrupted") }
         })
     }
 
+    private func interrupted(_ message: String) {
+        guard known != nil, target != nil else { stop(message); return }
+        reconnecting = true
+        closeConnection("Waiting for Ubuntu · reconnecting automatically")
+        scheduleRetry()
+    }
+
+    private func scheduleRetry() {
+        guard !paused, let target = target, let peer = known else { return }
+        retry?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.connect(target, peer: peer) }
+        retry = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        delay = min(delay * 2, 5)
+    }
+
+    func pause() {
+        guard !paused else { return }
+        paused = true
+        retry?.cancel()
+        reconnecting = known != nil && target != nil
+        closeConnection("Mac is locked or asleep")
+    }
+
+    func resume() {
+        guard paused else { return }
+        paused = false
+        delay = 0
+        if reconnecting { scheduleRetry() }
+    }
+
     func stop(_ message: String = "Disconnected") {
+        retry?.cancel()
+        retry = nil
+        reconnecting = false
+        target = nil
+        known = nil
+        delay = 1
+        closeConnection(message)
+    }
+
+    private func closeConnection(_ message: String) {
+        attempt = UUID()
         timer?.invalidate()
         timer = nil
         socket?.cancel()
@@ -188,6 +255,7 @@ final class Link {
         busy = false
         online = false
         pointerReady = false
+        playbackReady = false
         audioReady = false
         queued = 0
         audioQueued = 0

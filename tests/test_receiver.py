@@ -8,9 +8,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ubuntu"))
 from relay import Receiver, PORT, receive, send, match_code
-from devices import Keyboard
+from devices import Keyboard, Playback
 
 
 class FakeDesktop:
@@ -44,6 +45,9 @@ class FakeDesktop:
 
     def point(self, action, x, y):
         self.events.append((action, x, y))
+
+    def playback(self, on):
+        self.events.append(("playback", on))
 
     def mic(self, on):
         self.events.append(("mic", on))
@@ -190,6 +194,66 @@ class TestRelay(unittest.TestCase):
         keys.key = lambda key, down: calls.append((key, down))
         keys.release()
         self.assertEqual(sorted(calls), [(29, 0), (30, 0), (42, 0)])
+
+    def test_stereo_playback_with_heartbeat_and_key(self):
+        s, token = self.pair()
+        s.close()
+        s = self.client()
+        send(s, b"w" + token)
+        self.assertEqual(receive(s, 1), b"OTS")
+        fd, writer = os.pipe()
+        block = b"\x18\x00\xe0\xff" * 480
+        closed = threading.Event()
+        from types import SimpleNamespace
+        def start(playback):
+            playback.capture = SimpleNamespace(stdout=os.fdopen(fd, "rb", buffering=0))
+        def close(playback):
+            if playback.capture:
+                playback.capture.stdout.close()
+                playback.capture = None
+                closed.set()
+        try:
+            with patch.object(Playback, "start", start), patch.object(Playback, "close", close):
+                send(s, b"S1")
+                self.assertEqual(receive(s, 1), b"S1")
+                os.write(writer, block)
+                send(s, b"K1")
+                send(s, b"E\x1e\x01")
+                send(s, b"P")
+                self.assertEqual({receive(s, 1), receive(s, 1)}, {b"H" + block, b"P"})
+                self.assertIn((30, 1), self.desktop.events)
+                s.close()
+                self.assertTrue(closed.wait(2))
+        finally:
+            os.close(writer)
+            if not closed.is_set():
+                os.close(fd)
+
+    @unittest.skipUnless(os.environ.get("TEST_SWIFT"), "Run scripts/test.sh on macOS")
+    def test_swift_reconnect_after_receiver_restart(self):
+        process = subprocess.Popen(["build/test-client"], text=True,
+            env=dict(os.environ, TEST_PEER=self.temp.name + "/sender.json", TEST_RECONNECT="1"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.addCleanup(process.stdout.close)
+        try:
+            until = time.monotonic() + 5
+            while "connected" not in self.desktop.events:
+                self.assertLess(time.monotonic(), until)
+                time.sleep(.02)
+            self.r.stop()
+            self.server.join(3)
+            time.sleep(1.3)    # Keep the receiver unavailable through at least one retry.
+            self.r = Receiver(self.temp.name, self.desktop, "127.0.0.1")
+            self.server = threading.Thread(target=self.r.run, daemon=True)
+            self.server.start()
+            output, _ = process.communicate(timeout=14)
+            self.assertEqual(process.returncode, 0, output)
+            self.assertEqual(self.desktop.events.count("connected"), 2, output)
+            self.assertEqual(output.count("PAIR "), 1, output)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(2)
 
     @unittest.skipUnless(os.environ.get("TEST_SWIFT"), "Run scripts/test.sh on macOS")
     def test_mac_interop(self):
